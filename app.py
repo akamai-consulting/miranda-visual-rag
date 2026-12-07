@@ -1,9 +1,11 @@
+import io
 import json
 import re
 import time
 from pathlib import Path
 from urllib import request
 
+from PIL import Image, ImageOps
 import streamlit as st
 import torch
 import torch.nn.functional as F
@@ -162,7 +164,7 @@ def sync_device():
 @st.cache_resource
 def load_clip():
 
-    model, _, _ = open_clip.create_model_and_transforms(
+    model, _, preprocess = open_clip.create_model_and_transforms(
         CLIP_MODEL,
         pretrained=CLIP_PRETRAINED
     )
@@ -174,10 +176,18 @@ def load_clip():
         CLIP_MODEL
     )
 
-    return model, tokenizer
+    return model, tokenizer, preprocess
 
 
-clip_model, tokenizer = load_clip()
+@st.cache_resource
+def load_cpu_image_model():
+    model, _, _ = open_clip.create_model_and_transforms(
+        CLIP_MODEL, pretrained=CLIP_PRETRAINED
+    )
+    return model.to("cpu").eval()
+
+
+clip_model, tokenizer, clip_preprocess = load_clip()
 
 
 # ============================================================
@@ -929,6 +939,9 @@ defaults = {
     "pending_model": None,
     "pending_min_score": None,
     "pending_index_key": None,
+    "pending_image_bytes": None,
+    "pending_image_encoder": None,
+    "pending_gemm_runs": 1,
 }
 
 
@@ -963,6 +976,18 @@ with st.sidebar:
 
     st.divider()
 
+
+    image_encoder_choice = st.radio(
+        "Query image embedding", ["CPU", "GPU / MPS"],
+        disabled=processing or DEVICE.type == "cpu",
+    )
+    if DEVICE.type == "cpu":
+        image_encoder_choice = "CPU"
+    benchmark = st.checkbox("Diagnostic: GEMM ×5", value=True, disabled=processing)
+    # Load before timing; retain CPU model for subsequent comparisons.
+    if image_encoder_choice == "CPU" and DEVICE.type != "cpu":
+        load_cpu_image_model()
+    st.divider()
 
     index_keys = list(
         INDEX_OPTIONS.keys()
@@ -1093,6 +1118,9 @@ for message in st.session_state.messages:
         )
 
 
+        if message.get("image_bytes"):
+            st.image(message["image_bytes"], width=280)
+
         if message.get(
             "catalog_size"
         ):
@@ -1169,6 +1197,14 @@ for message in st.session_state.messages:
                 "timing"
             ]
 
+            if "preprocess_ms" in t:
+                st.caption(
+                    f'Encoder: {t["encoder"]} | Preprocess: {t["preprocess_ms"]:.1f} ms | '
+                    f'Transfer: {t["transfer_ms"]:.3f} ms'
+                )
+                st.caption("GEMM runs: " + " | ".join(
+                    f"{v:.3f} ms" for v in t["gemm_runs_ms"]
+                ))
             st.caption(
                 f'LLM: {t["llm_ms"]:.1f} ms | '
                 f'CLIP: {t["clip_ms"]:.1f} ms | '
@@ -1213,6 +1249,26 @@ for message in st.session_state.messages:
 # INPUT
 # ============================================================
 
+uploaded_image = st.file_uploader(
+    "Or show Miranda one image", type=["jpg", "jpeg", "png", "webp"],
+    disabled=processing,
+)
+if st.button("Search by image", disabled=processing or uploaded_image is None):
+    image_bytes = uploaded_image.getvalue()
+    st.session_state.messages.append({
+        "role": "user", "text": "Find visually similar designs to this image.",
+        "image_bytes": image_bytes,
+    })
+    st.session_state.pending_message = "Find visually similar designs to this image."
+    st.session_state.pending_image_bytes = image_bytes
+    st.session_state.pending_image_encoder = image_encoder_choice
+    st.session_state.pending_gemm_runs = 5 if benchmark else 1
+    st.session_state.pending_model = ollama_model
+    st.session_state.pending_min_score = min_score
+    st.session_state.pending_index_key = selected_index_key
+    st.rerun()
+
+st.caption("— or search with text —")
 user_message = st.chat_input(
     "Ask Miranda's fashion archive...",
     disabled=processing
@@ -1229,6 +1285,9 @@ if user_message:
     )
 
 
+    st.session_state.pending_image_bytes = None
+    st.session_state.pending_image_encoder = None
+    st.session_state.pending_gemm_runs = 5 if benchmark else 1
     st.session_state.pending_message = (
         user_message
     )
@@ -1275,6 +1334,8 @@ if (
     )
 
 
+    pending_image_bytes = st.session_state.pending_image_bytes
+    pending_image_encoder = st.session_state.pending_image_encoder
     pending_index_path = (
         INDEX_OPTIONS[
             pending_index_key
@@ -1321,23 +1382,30 @@ if (
             llm_ms = 0.0
 
 
-            # All text goes through intent validation: the old English fast path
-            # could silently ignore a hard constraint or a negated property.
-            st.write("Checking whether Miranda can honor the request...")
-            llm_start = time.perf_counter()
-            try:
-                intent = interpret(
-                    pending_message,
-                    previous_query,
-                    lambda prompt: call_ollama_chat_json(prompt, pending_model),
-                )
+            if pending_image_bytes is not None:
+                intent = {"domain": "fashion_search", "decision": "SEARCH",
+                          "query_en": None, "is_followup": False, "tumble_dry": "NONE"}
                 llm_ok = True
-            except Exception as exc:
-                llm_ok = False
-                print(f"Grounding intent error: {exc}")
-                intent = {}
-            llm_ms = (time.perf_counter() - llm_start) * 1000
-            route = "Ollama intent validation → CLIP → GEMM → eligibility mask → Top-K"
+                route = "uploaded image → CLIP image encoder → GEMM"
+                st.write("Image query detected — skipping LLM.")
+            else:
+                # All text goes through intent validation: the old English fast path
+                # could silently ignore a hard constraint or a negated property.
+                st.write("Checking whether Miranda can honor the request...")
+                llm_start = time.perf_counter()
+                try:
+                    intent = interpret(
+                        pending_message,
+                        previous_query,
+                        lambda prompt: call_ollama_chat_json(prompt, pending_model),
+                    )
+                    llm_ok = True
+                except Exception as exc:
+                    llm_ok = False
+                    print(f"Grounding intent error: {exc}")
+                    intent = {}
+                llm_ms = (time.perf_counter() - llm_start) * 1000
+                route = "Ollama intent validation → CLIP → GEMM → eligibility mask → Top-K"
 
             # =================================================
             # LLM FAILURE
@@ -1412,10 +1480,8 @@ if (
             )
 
 
-            st.write(
-                f'Retrieval query: '
-                f'"{retrieval_query}"'
-            )
+            if retrieval_query is not None:
+                st.write(f'Retrieval query: "{retrieval_query}"')
 
 
             st.write(
@@ -1428,49 +1494,55 @@ if (
             # CLIP
             # =================================================
 
-            st.write(
-                "Encoding fashion intent..."
-            )
-
-
-            tokens = tokenizer(
-                [retrieval_query]
-            ).to(
-                DEVICE
-            )
-
-
-            sync_device()
-
-
-            clip_start = (
-                time.perf_counter()
-            )
-
-
-            with torch.no_grad():
-
-                query_embedding = (
-                    clip_model.encode_text(
-                        tokens
-                    )
-                )
-
-
-                query_embedding = F.normalize(
-                    query_embedding,
-                    dim=-1
-                )
-
-
-            sync_device()
-
-
-            clip_ms = (
-                time.perf_counter()
-                - clip_start
-            ) * 1000
-
+            preprocess_ms = transfer_ms = 0.0
+            encoder = "Text / " + DEVICE.type.upper()
+            if pending_image_bytes is not None:
+                use_cpu = pending_image_encoder == "CPU" or DEVICE.type == "cpu"
+                encoder = "CPU" if use_cpu else DEVICE.type.upper()
+                st.write(f"Encoding uploaded image on {encoder}...")
+                try:
+                    start = time.perf_counter()
+                    with Image.open(io.BytesIO(pending_image_bytes)) as image:
+                        image_tensor = clip_preprocess(ImageOps.exif_transpose(image).convert("RGB")).unsqueeze(0)
+                    preprocess_ms = (time.perf_counter() - start) * 1000
+                    model = (load_cpu_image_model() if DEVICE.type != "cpu" else clip_model) if use_cpu else clip_model
+                    if not use_cpu:
+                        sync_device()
+                        start = time.perf_counter()
+                        image_tensor = image_tensor.to(DEVICE)
+                        sync_device()
+                        transfer_ms = (time.perf_counter() - start) * 1000
+                    sync_device()
+                    start = time.perf_counter()
+                    with torch.no_grad():
+                        query_embedding = F.normalize(model.encode_image(image_tensor), dim=-1)
+                    sync_device()
+                    clip_ms = (time.perf_counter() - start) * 1000
+                    if use_cpu and DEVICE.type != "cpu":
+                        start = time.perf_counter()
+                        query_embedding = query_embedding.to(DEVICE)
+                        sync_device()
+                        transfer_ms = (time.perf_counter() - start) * 1000
+                    del image_tensor
+                    route = f"uploaded image → {encoder} CLIP → {DEVICE.type.upper()} GEMM"
+                except Exception as exc:
+                    print(f"Image encoding error: {exc}")
+                    st.session_state.messages.append({"role": "assistant", "text": "I couldn't encode that image. Please try another image."})
+                    for key in ("pending_message", "pending_model", "pending_min_score", "pending_index_key", "pending_image_bytes", "pending_image_encoder"):
+                        st.session_state[key] = None
+                    st.rerun()
+            else:
+                st.write("Encoding fashion intent...")
+                sync_device()
+                start = time.perf_counter()
+                tokens = tokenizer([retrieval_query]).to(DEVICE)
+                sync_device()
+                preprocess_ms = (time.perf_counter() - start) * 1000
+                start = time.perf_counter()
+                with torch.no_grad():
+                    query_embedding = F.normalize(clip_model.encode_text(tokens), dim=-1)
+                sync_device()
+                clip_ms = (time.perf_counter() - start) * 1000
 
             # =================================================
             # GEMM
@@ -1481,28 +1553,14 @@ if (
             )
 
 
-            sync_device()
-
-
-            gemm_start = (
-                time.perf_counter()
-            )
-
-
-            scores = (
-                query_embedding
-                @ pending_catalog.T
-            )
-
-
-            sync_device()
-
-
-            gemm_ms = (
-                time.perf_counter()
-                - gemm_start
-            ) * 1000
-
+            gemm_runs_ms = []
+            for _ in range(st.session_state.pending_gemm_runs):
+                sync_device()
+                gemm_start = time.perf_counter()
+                scores = query_embedding @ pending_catalog.T
+                sync_device()
+                gemm_runs_ms.append((time.perf_counter() - gemm_start) * 1000)
+            gemm_ms = gemm_runs_ms[0]
 
             # Eligibility is deterministic and is enforced BEFORE Top-K.
             # These path-derived labels are SYNTHETIC, NOT real care facts.
@@ -1675,6 +1733,10 @@ if (
             timing = {
                 "llm_ms": llm_ms,
                 "clip_ms": clip_ms,
+                "encoder": encoder,
+                "preprocess_ms": preprocess_ms,
+                "transfer_ms": transfer_ms,
+                "gemm_runs_ms": gemm_runs_ms,
                 "gemm_ms": gemm_ms,
                 "topk_ms": topk_ms,
             }
@@ -1727,6 +1789,8 @@ if (
             st.session_state.pending_model = None
             st.session_state.pending_min_score = None
             st.session_state.pending_index_key = None
+            st.session_state.pending_image_bytes = None
+            st.session_state.pending_image_encoder = None
 
 
             status_box.update(
