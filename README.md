@@ -61,6 +61,9 @@ normalized query vector
 PyTorch GEMM: q @ E.T
       |
       v
+Deterministic eligibility mask (when required)
+      |
+      v
 Top-K images + confidence gate
 ```
 
@@ -299,7 +302,100 @@ normalized image embeddings, similarity is simply:
 S = q E^T
 ```
 
-The highest values in `S` are the Top-K candidates.
+For unconstrained retrieval, the highest values in `S` are the
+Top-K candidates.
+
+For constrained retrieval, a Boolean eligibility mask `M` is applied
+before the final Top-K selection:
+
+```text
+S_filtered[i] = S[i]    if M[i] is True
+S_filtered[i] = -inf    otherwise
+```
+
+This preserves the original similarity scores of eligible candidates
+while excluding ineligible candidates from selection.
+
+## Groundedness: Miranda Learns to Say No
+
+**Similarity is not permission, and relevance is not eligibility.**
+
+The groundedness extension demonstrates how visual similarity and
+hard requirements can be handled by different components.
+
+For example:
+
+```text
+gray sweater with center zip
+```
+
+is a visual similarity query, whereas:
+
+```text
+gray sweater with center zip, but must be tumble-dryable
+```
+
+also contains a hard eligibility requirement.
+
+Miranda separates these responsibilities:
+
+| Component | Responsibility |
+|---|---|
+| LLM | Interpret natural-language intent and constraints |
+| OpenCLIP | Represent visual and textual similarity |
+| PyTorch GEMM | Compute similarity scores |
+| Product metadata | Supply known facts about each item |
+| Deterministic logic | Enforce hard requirements before final Top-K |
+
+The implementation includes:
+
+- `grounding.py`: constraint interpretation and eligibility filtering.
+- `app.py`: integration with the visual retrieval pipeline.
+- `tests/test_grounding.py`: automated groundedness tests.
+- Diagnostic output showing why candidates are accepted or rejected.
+
+In the published experiment, the tumble-dry requirement excluded
+13,435 of the 289,222 catalog entries, leaving 275,787 eligible
+candidates.
+
+### Important: synthetic demonstration metadata
+
+DeepFashion does not provide authoritative garment-care instructions.
+The experiment therefore uses synthetic Boolean labels derived from
+image paths.
+
+These labels are for architectural demonstration only and must not
+be interpreted as real garment-care advice.
+
+A production system should obtain authoritative facts from trusted
+sources, such as manufacturer care instructions.
+
+### Enterprise security implications
+
+The same separation of responsibilities applies to enterprise RAG,
+access control, compliance filtering, and AI agent authorization.
+
+However, enterprise authorization must be enforced at an appropriate
+access boundary, before restricted information reaches the model.
+The garment-filtering demonstration is not a production access-control
+implementation.
+
+### Reproducing the published experiment
+
+The original implementation referenced in the Akamai article is
+preserved in the
+[feature/minimal-groundedness branch](https://github.com/akamai-consulting/miranda-visual-rag/tree/feature/minimal-groundedness)
+at [commit 5a399ce](https://github.com/akamai-consulting/miranda-visual-rag/commit/5a399ce).
+
+Run the groundedness tests from the repository root:
+
+```bash
+python -m pytest tests/test_grounding.py -v
+```
+
+For the architectural discussion and experimental results, read:
+
+[Your AI Assistant Can't Tell "Relevant" From "Allowed": Miranda Learns to Say No](https://www.akamai.com/blog/ai/ai-assistant-relevant-allowed-miranda-learns-say-no)
 
 ## Routing principle
 
@@ -318,6 +414,11 @@ This separation gives each component a narrow job: when needed, the
 selected LLM interprets language; CLIP represents visual meaning; and
 GEMM performs retrieval. The LLM is therefore a replaceable adapter
 rather than a dependency of the retrieval engine.
+
+Queries containing hard requirements also need constraint
+interpretation. Eligibility is then enforced by deterministic logic,
+rather than by asking the LLM to guess whether individual garments
+satisfy the requirement.
 
 ## Security-by-design test cases
 
@@ -379,12 +480,32 @@ The repository `.gitignore` excludes the local virtual environment,
 
 ## Related reading
 
-The accompanying Akamai blog article, **"What Would RAG Look Like If
-Miranda Priestly Were the User?"**, explains the motivation,
-measurements, routing decisions, security experiments, and final
-semantic retrieval test.
+The following Akamai engineering articles explore the architectural
+principles behind Miranda:
 
-Add the public article URL here after publication.
+### 1. Visual retrieval without a vector database
+
+[What Would RAG Look Like If Miranda Priestly Were the User?](https://www.akamai.com/blog/ai/what-would-rag-look-like-miranda-priestly-were-user)
+
+By Alex Leung. Explains the original architecture, measurements,
+language routing, security experiments, and semantic visual retrieval
+using OpenCLIP and PyTorch GEMM.
+
+### 2. The limitations of semantic similarity
+
+[Vector Search Can't Tell Yes From No](https://www.akamai.com/blog/ai/vector-search-cant-tell-yes-from-no)
+
+By Sachidananda Karkala. Explores why semantic similarity alone
+cannot establish whether a result satisfies a requirement.
+
+### 3. Groundedness and deterministic enforcement
+
+[Your AI Assistant Can't Tell "Relevant" From "Allowed": Miranda Learns to Say No](https://www.akamai.com/blog/ai/ai-assistant-relevant-allowed-miranda-learns-say-no)
+
+By Alex Leung. Extends Miranda with grounded retrieval, separating
+language interpretation, visual similarity, authoritative facts,
+and deterministic enforcement. It also explores the implications
+for enterprise RAG and AI agent authorization.
 
 ## License
 
